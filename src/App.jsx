@@ -209,10 +209,13 @@ const isIssueDate = (date, today) => {
   return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
 };
 
-const missingIssueRanges = (issues, today) => {
+const ISSUE_MONITORING_START_KEY = "wh_issue_monitoring_start";
+
+const missingIssueRanges = (issues, today, monitoringStart) => {
   const loggedDays = issues.filter((issue) => isIssueDate(issue.date, today));
-  if (loggedDays.length === 0) return [];
-  const firstDay = loggedDays.reduce((first, issue) => issue.date < first ? issue.date : first, today);
+  const firstDay = isIssueDate(monitoringStart, today)
+    ? monitoringStart
+    : loggedDays.reduce((first, issue) => issue.date < first ? issue.date : first, today);
   const recorded = new Set(loggedDays.filter((issue) => !issue.cancelled).map((issue) => issue.date));
   const ranges = [];
   let range = null;
@@ -2239,7 +2242,28 @@ function IssueView({ items, issues, objects, checklists = [], role, onIssue, onA
   const [today, setToday] = useState(issueToday);
   const [savingIssue, setSavingIssue] = useState(false);
   const [issueError, setIssueError] = useState(false);
-  const missingRanges = useMemo(() => missingIssueRanges(issues, today), [issues, today]);
+  const [warningsCollapsed, setWarningsCollapsed] = useState(false);
+  const [monitoringStart, setMonitoringStart] = useState(() => {
+    try {
+      return localStorage.getItem(ISSUE_MONITORING_START_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+  const missingRanges = useMemo(
+    () => missingIssueRanges(issues, today, monitoringStart),
+    [issues, today, monitoringStart],
+  );
+  const updateMonitoringStart = (date) => {
+    try {
+      if (date) localStorage.setItem(ISSUE_MONITORING_START_KEY, date);
+      else localStorage.removeItem(ISSUE_MONITORING_START_KEY);
+    } catch {
+      // Настройка продолжает действовать до закрытия вкладки выдачи.
+    }
+    setMonitoringStart(date);
+    setWarningsCollapsed(false);
+  };
   useEffect(() => {
     const refresh = () => setToday(issueToday());
     const timer = setInterval(refresh, 30000);
@@ -2392,14 +2416,34 @@ function IssueView({ items, issues, objects, checklists = [], role, onIssue, onA
       </div>
 
       {missingRanges.length > 0 && (
-        <div className="wh-issue-gaps" role="status">
-          <strong>⚠️ В журнале нет выдач за следующие дни</strong>
-          <ul>
-            {missingRanges.map(({ start, end }) => (
-              <li key={start}>{fmtDate(start)}{end !== start && ` – ${fmtDate(end)}`}</li>
-            ))}
-          </ul>
-          Проверьте, все ли фактические выдачи внесены.
+        <div className="wh-issue-gaps">
+          <div className="wh-issue-monitoring-actions">
+            <strong role="status">⚠️ В журнале есть дни без выдач</strong>
+            <button type="button" className="wh-btn-ghost" aria-expanded={!warningsCollapsed} aria-controls="wh-issue-gap-details" onClick={() => setWarningsCollapsed((collapsed) => !collapsed)}>
+              {warningsCollapsed ? "Показать список" : "Свернуть список"}
+            </button>
+            {monitoringStart !== today && (
+              <button type="button" className="wh-btn-secondary" onClick={() => updateMonitoringStart(issueToday())}>
+                Начать проверку с сегодняшнего дня
+              </button>
+            )}
+          </div>
+          <div id="wh-issue-gap-details" hidden={warningsCollapsed}>
+            <ul>
+              {missingRanges.map(({ start, end }) => (
+                <li key={start}>{fmtDate(start)}{end !== start && ` – ${fmtDate(end)}`}</li>
+              ))}
+            </ul>
+            Проверьте, все ли фактические выдачи внесены.
+          </div>
+        </div>
+      )}
+      {isIssueDate(monitoringStart, today) && (
+        <div className="wh-issue-monitoring-actions wh-issue-monitoring-period">
+          <span role="status">Проверка пропусков с {fmtDate(monitoringStart)}</span>
+          <button type="button" className="wh-btn-ghost" onClick={() => updateMonitoringStart("")}>
+            Проверять всю историю
+          </button>
         </div>
       )}
 
@@ -4376,6 +4420,8 @@ h2 { font-family: 'Poppins', sans-serif; font-size: 15px; font-weight: 600; marg
 .wh-issue-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
 .wh-issue-date { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
 .wh-issue-gaps { background: #FFF4DC; border: 1.5px solid #F5A524; border-radius: 12px; color: #8A5200; padding: 12px; margin-bottom: 14px; font-size: 13px; }
+.wh-issue-monitoring-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wh-issue-monitoring-period { margin-bottom: 14px; color: var(--muted); font-size: 13px; }
 .wh-issue-gaps ul { margin: 6px 0; padding-left: 22px; max-height: 9rem; overflow: auto; }
 .wh-log-header { display: flex; justify-content: space-between; align-items: center; margin: 28px 0 14px; flex-wrap: wrap; gap: 10px; }
 .wh-apt-badge {
