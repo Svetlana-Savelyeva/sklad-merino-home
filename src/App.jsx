@@ -199,6 +199,38 @@ const getAssetDistribution = (asset, transfers) => {
 
 const todayISO = () => new Date().toISOString().slice(0, 10);
 
+const issueToday = () => new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Europe/Moscow", year: "numeric", month: "2-digit", day: "2-digit",
+}).format(new Date());
+
+const isIssueDate = (date, today) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > today) return false;
+  const parsed = new Date(date + "T00:00:00Z");
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
+};
+
+const missingIssueRanges = (issues, today) => {
+  const loggedDays = issues.filter((issue) => isIssueDate(issue.date, today));
+  if (loggedDays.length === 0) return [];
+  const firstDay = loggedDays.reduce((first, issue) => issue.date < first ? issue.date : first, today);
+  const recorded = new Set(loggedDays.filter((issue) => !issue.cancelled).map((issue) => issue.date));
+  const ranges = [];
+  let range = null;
+  for (const cursor = new Date(firstDay + "T00:00:00Z"); ; cursor.setUTCDate(cursor.getUTCDate() + 1)) {
+    const day = cursor.toISOString().slice(0, 10);
+    if (day >= today) break;
+    if (recorded.has(day)) {
+      range = null;
+    } else if (range) {
+      range.end = day;
+    } else {
+      range = { start: day, end: day };
+      ranges.push(range);
+    }
+  }
+  return ranges.reverse();
+};
+
 const fmtDate = (iso) => {
   const d = new Date(iso + "T00:00:00");
   return d.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric" });
@@ -467,17 +499,17 @@ const getSupabase = async () => {
 
 // Всё состояние склада хранится ОДНОЙ записью — так одно действие
 // пользователя даёт ровно одно обращение к хранилищу.
-const loadState = async () => {
+const loadState = async ({ withRevision = false } = {}) => {
   const supabase = await getSupabase();
   if (supabase) {
     try {
       const { data, error } = await supabase
         .from("warehouse_state")
-        .select("data")
+        .select(withRevision ? "data,updated_at" : "data")
         .eq("id", "main")
         .single();
       if (error || !data) return null; // строки ещё нет — это нормально при первом запуске
-      return data.data;
+      return withRevision ? data : data.data;
     } catch {
       return null;
     }
@@ -485,7 +517,9 @@ const loadState = async () => {
   if (hasPreviewStorage) {
     try {
       const res = await window.storage.get(PREVIEW_STORAGE_KEY, true);
-      return res ? JSON.parse(res.value) : null;
+      if (!res) return null;
+      const data = JSON.parse(res.value);
+      return withRevision ? { data } : data;
     } catch {
       return null; // ключа ещё нет — это нормально при первом запуске
     }
@@ -496,9 +530,21 @@ const loadState = async () => {
 // Сохраняет состояние в то хранилище, которое реально доступно (см. выше).
 // Бросает исключение, если сохранить некуда — вызывающий код это ловит и
 // показывает предупреждение вместо тихой потери данных.
-const persistPayload = async (payload) => {
+const persistPayload = async (payload, expectedRevision) => {
   const supabase = await getSupabase();
   if (supabase) {
+    if (expectedRevision !== undefined) {
+      const { data, error } = await supabase
+        .from("warehouse_state")
+        .update({ data: payload, updated_at: nowStamp() })
+        .eq("id", "main")
+        .eq("updated_at", expectedRevision)
+        .select("id")
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) throw new Error("Состояние склада изменилось во время сохранения");
+      return;
+    }
     const { error } = await supabase
       .from("warehouse_state")
       .upsert({ id: "main", data: payload, updated_at: new Date().toISOString() });
@@ -606,15 +652,13 @@ export default function WarehouseApp() {
   // добавить в другом месте — просто потому что "помнила" более старую
   // версию данных. Так это исключается для всех полей, кроме тех, что
   // реально меняет именно это действие.
-  const saveState = (partial) => {
-    (async () => {
-      let fresh = null;
-      try {
-        fresh = await loadState();
-      } catch {
-        fresh = null;
-      }
+  const saveState = (changes) => {
+    return (async () => {
+      const prepareChanges = typeof changes === "function";
+      const snapshot = await loadState({ withRevision: prepareChanges });
+      const fresh = prepareChanges ? snapshot?.data : snapshot;
       const base = fresh || { items, issues, receipts, objects, assets, assetTransfers, warehouses, changeLog, purchaseOptions, checklists, markupRate };
+      const partial = prepareChanges ? changes(fresh) : changes;
       const payload = {
         items: partial.items ?? base.items ?? items,
         issues: partial.issues ?? base.issues ?? issues,
@@ -628,13 +672,13 @@ export default function WarehouseApp() {
         checklists: partial.checklists ?? base.checklists ?? checklists,
         markupRate: partial.markupRate ?? base.markupRate ?? markupRate,
       };
-      await persistPayload(payload);
+      await persistPayload(payload, prepareChanges ? snapshot?.updated_at : undefined);
       // Если в базе оказались более свежие данные по полям, которые эта
       // вкладка не меняла сейчас, — подтягиваем их и в её собственное
       // состояние, чтобы интерфейс не расходился с тем, что реально сохранено.
       if (fresh) {
-        if (partial.items === undefined) setItems(payload.items);
-        if (partial.issues === undefined) setIssues(payload.issues);
+        if (prepareChanges || partial.items === undefined) setItems(payload.items);
+        if (prepareChanges || partial.issues === undefined) setIssues(payload.issues);
         if (partial.receipts === undefined) setReceipts(payload.receipts);
         if (partial.objects === undefined) setObjects(payload.objects);
         if (partial.assets === undefined) setAssets(payload.assets);
@@ -642,14 +686,15 @@ export default function WarehouseApp() {
         if (partial.warehouses === undefined) setWarehouses(payload.warehouses);
         if (partial.changeLog === undefined) setChangeLog(payload.changeLog);
         if (partial.purchaseOptions === undefined) setPurchaseOptions(payload.purchaseOptions);
-        if (partial.checklists === undefined) setChecklists(payload.checklists);
+        if (prepareChanges || partial.checklists === undefined) setChecklists(payload.checklists);
         if (partial.markupRate === undefined) setMarkupRate(payload.markupRate);
       }
     })()
-      .then(() => setSaveError(false))
+      .then(() => { setSaveError(false); return true; })
       .catch((e) => {
         console.error("Ошибка сохранения:", e);
-        setSaveError(true);
+        if (typeof changes !== "function") setSaveError(true);
+        return false;
       });
   };
 
@@ -782,11 +827,10 @@ export default function WarehouseApp() {
     objects.find((o) => o.number === issue.roomNumber && o.name === issue.roomName) ||
     objects.find((o) => o.active && o.number === issue.roomNumber);
 
-  const syncChecklistsOnIssue = (issue) => {
-    const obj = findObjectForIssue(issue);
+  const syncChecklistsOnIssue = (issue, obj, currentChecklists) => {
     if (!obj) return null;
     let changed = false;
-    const next = checklists.map((c) => {
+    const next = currentChecklists.map((c) => {
       if (c.itemId !== issue.itemId || (c.excluded || []).includes(obj.id)) return c;
       const stages = c.stages && c.stages.length ? c.stages : CHECK_STAGES;
       const key = stages[stages.length - 1].key;
@@ -823,29 +867,33 @@ export default function WarehouseApp() {
     return changed ? next : null;
   };
 
-  const issueItem = (itemId, roomNumber, roomName, qty, note) => {
-    const item = items.find((i) => i.id === itemId);
-    if (!item) return;
-    const q = Math.min(qty, item.quantity);
-    if (q <= 0) return;
-    const newItems = items.map((i) => (i.id === itemId ? { ...i, quantity: i.quantity - q } : i));
-    const newIssue = {
-      id: nextId("s"),
-      itemId,
-      roomNumber,
-      roomName,
-      qty: q,
-      date: todayISO(),
-      note: note.trim(),
-      cost: q * item.unitCost,
-      by: userName,
-    };
-    const newIssues = [newIssue, ...issues];
-    setItems(newItems);
-    setIssues(newIssues);
-    const newLists = syncChecklistsOnIssue(newIssue);
-    if (newLists) setChecklists(newLists);
-    saveState({ items: newItems, issues: newIssues, ...(newLists ? { checklists: newLists } : {}) });
+  const issueItem = (itemId, objectId, qty, note, date) => {
+    if (!isIssueDate(date, issueToday()) || !Number.isFinite(qty) || qty <= 0) return false;
+    return saveState((fresh) => {
+      if (!fresh) throw new Error("Не удалось прочитать состояние склада");
+      const item = fresh.items?.find((i) => i.id === itemId);
+      const object = (fresh.objects ?? objects).find((o) => o.id === objectId && o.active);
+      if (!item || !object || qty > item.quantity) {
+        throw new Error("Изменились остатки или доступность объекта");
+      }
+      const newIssue = {
+        id: nextId("s"),
+        itemId,
+        roomNumber: object.number,
+        roomName: object.name,
+        qty,
+        date,
+        note: note.trim(),
+        cost: qty * item.unitCost,
+        by: userName,
+      };
+      const newLists = syncChecklistsOnIssue(newIssue, object, fresh.checklists ?? checklists);
+      return {
+        items: fresh.items.map((i) => i.id === itemId ? { ...i, quantity: i.quantity - qty } : i),
+        issues: [newIssue, ...(fresh.issues ?? issues)],
+        ...(newLists ? { checklists: newLists } : {}),
+      };
+    });
   };
 
   // Отмена ошибочной выдачи: количество возвращается на остаток позиции,
@@ -1739,6 +1787,20 @@ const FORCE_STACK_STYLE = { display: "flex", flexDirection: "column", gap: 14 };
 function ReceiveForm({ items, receipts = [], purchaseOptions = [], initialMode = "existing", onReceiveStock, onReceiveNewItem, onClose }) {
   const [mode, setMode] = useState(initialMode); // "existing" | "new"
   const [itemId, setItemId] = useState(items[0]?.id || "");
+  const [issueDate, setIssueDate] = useState("");
+  const [today, setToday] = useState(issueToday);
+  const [savingIssue, setSavingIssue] = useState(false);
+  const [issueError, setIssueError] = useState(false);
+  const missingRanges = useMemo(() => missingIssueRanges(issues, today), [issues, today]);
+  useEffect(() => {
+    const refresh = () => setToday(issueToday());
+    const timer = setInterval(refresh, 30000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
   const [supplier, setSupplier] = useState("");
   const [materialQuery, setMaterialQuery] = useState("");
   const [materialOpen, setMaterialOpen] = useState(false);
@@ -2234,14 +2296,14 @@ function IssueView({ items, issues, objects, checklists = [], role, onIssue, onA
   const selectedObject = objects.find((o) => o.id === objectId);
   const qtyNum = Number(qty) || 0;
   const overStock = item && qtyNum > item.quantity;
-  const canSubmit = item && selectedObject && qtyNum > 0 && !overStock;
+  const canSubmit = item && selectedObject?.active && qtyNum > 0 && !overStock && isIssueDate(issueDate, today) && !savingIssue;
 
   // Предупреждения (не запрещают выдачу): повторная выдача и уже отмеченная квартира.
   const repeatIssues = item && selectedObject
     ? issues.filter((s) => {
         if (s.cancelled || s.itemId !== item.id) return false;
         if (s.roomNumber !== selectedObject.number || s.roomName !== selectedObject.name) return false;
-        return daysBetween(s.date, todayISO()) <= dupWindowDays(item, checklists);
+        return daysBetween(s.date, issueDate || today) <= dupWindowDays(item, checklists);
       })
     : [];
   const alreadyInChecklists = item && selectedObject
@@ -2254,17 +2316,25 @@ function IssueView({ items, issues, objects, checklists = [], role, onIssue, onA
   const anomalies = findAnomalies(issues, items, checklists);
   const [showAnomalies, setShowAnomalies] = useState(false);
   const [justIssued, setJustIssued] = useState(null);
-  useEffect(() => { setJustIssued(null); }, [itemId, objectId]);
-  const isJust = !!justIssued && justIssued.itemId === itemId && justIssued.objectId === objectId;
+  useEffect(() => { setJustIssued(null); }, [itemId, objectId, issueDate]);
+  const isJust = !!justIssued && justIssued.itemId === itemId && justIssued.objectId === objectId && justIssued.date === issueDate;
 
-  const submit = () => {
+  const submit = async () => {
     if (!canSubmit) return;
-    onIssue(itemId, selectedObject.number, selectedObject.name, qtyNum, note);
+    setSavingIssue(true);
+    setIssueError(false);
+    setJustIssued(null);
+    const saved = await onIssue(itemId, selectedObject.id, qtyNum, note, issueDate);
+    setSavingIssue(false);
+    if (!saved) {
+      setIssueError(true);
+      return;
+    }
     // Объект и материал остаются выбранными: на одну квартиру обычно выдают
     // несколько позиций подряд, а один материал — на несколько квартир.
     // Чтобы предупреждение о повторе не срабатывало на только что сделанную
     // выдачу, запоминаем её и показываем вместо предупреждения зелёную отметку.
-    setJustIssued({ itemId, objectId, text: `${item.name} → ${selectedObject.number} · ${selectedObject.name}` });
+    setJustIssued({ itemId, objectId, date: issueDate, text: `${item.name} → ${selectedObject.number} · ${selectedObject.name}` });
     setQty(defaultIssueQuantity(item));
     setNote("");
   };
@@ -2321,6 +2391,18 @@ function IssueView({ items, issues, objects, checklists = [], role, onIssue, onA
         )}
       </div>
 
+      {missingRanges.length > 0 && (
+        <div className="wh-issue-gaps" role="status">
+          <strong>⚠️ В журнале нет выдач за следующие дни</strong>
+          <ul>
+            {missingRanges.map(({ start, end }) => (
+              <li key={start}>{fmtDate(start)}{end !== start && ` – ${fmtDate(end)}`}</li>
+            ))}
+          </ul>
+          Проверьте, все ли фактические выдачи внесены.
+        </div>
+      )}
+
       {role === "admin" && showObjects && (
         <div className="wh-panel">
           <div className="wh-panel-title">
@@ -2369,7 +2451,14 @@ function IssueView({ items, issues, objects, checklists = [], role, onIssue, onA
       )}
 
       <div className="wh-panel wh-panel-static">
-        <div className="wh-form-grid" style={FORCE_STACK_STYLE}>
+        <fieldset className="wh-form-grid wh-issue-fields" style={FORCE_STACK_STYLE} disabled={savingIssue}>
+          <div className="wh-span-2 wh-issue-date">
+            <label>
+              Фактическая дата выдачи
+              <input type="date" required max={today} value={issueDate} onChange={(e) => setIssueDate(e.target.value)} />
+            </label>
+            <button type="button" className="wh-btn-secondary" onClick={() => setIssueDate(today)}>Сегодня</button>
+          </div>
           <div className="wh-span-2 wh-field-block">
             Материал
             <div className="wh-material-combo">
@@ -2473,11 +2562,17 @@ function IssueView({ items, issues, objects, checklists = [], role, onIssue, onA
             Комментарий (необязательно)
             <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Причина выдачи, № заявки…" />
           </label>
-        </div>
+        </fieldset>
+
+        {issueError && (
+          <div className="wh-warning-line" role="alert">
+            Не удалось подтвердить сохранение. Проверьте запись в журнале после обновления страницы, прежде чем повторить выдачу.
+          </div>
+        )}
 
         {isJust && (
           <div style={{ background: "#EAFBF3", border: "1.5px solid var(--pos)", borderRadius: 12, padding: "10px 12px", margin: "10px 0", color: "#157a58", fontSize: 13, lineHeight: 1.5 }}>
-            ✓ Выдано: {justIssued.text}. Выберите следующий материал — объект останется тот же.
+            ✓ Выдача за {fmtDate(justIssued.date)} сохранена: {justIssued.text}.
           </div>
         )}
 
@@ -2509,7 +2604,7 @@ function IssueView({ items, issues, objects, checklists = [], role, onIssue, onA
             )}
           </div>
           <button className="wh-btn-primary" disabled={!canSubmit} onClick={submit}>
-            {isJust ? "Выдать ещё раз" : "Выдать материал"}
+            {savingIssue ? "Сохраняем…" : isJust ? "Выдать ещё раз" : "Выдать материал"}
           </button>
         </div>
       </div>
@@ -4277,7 +4372,11 @@ h2 { font-family: 'Poppins', sans-serif; font-size: 15px; font-weight: 600; marg
 .wh-row-transfer { grid-template-columns: 92px 1.3fr 1.3fr 1.3fr 70px 1.4fr; min-width: 680px; }
 .wh-row-audit { grid-template-columns: 140px 170px 1.2fr 1.8fr 120px; min-width: 760px; }
 
-/* ---- issue log ---- */
+/* ---- issue form and log ---- */
+.wh-issue-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+.wh-issue-date { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.wh-issue-gaps { background: #FFF4DC; border: 1.5px solid #F5A524; border-radius: 12px; color: #8A5200; padding: 12px; margin-bottom: 14px; font-size: 13px; }
+.wh-issue-gaps ul { margin: 6px 0; padding-left: 22px; max-height: 9rem; overflow: auto; }
 .wh-log-header { display: flex; justify-content: space-between; align-items: center; margin: 28px 0 14px; flex-wrap: wrap; gap: 10px; }
 .wh-apt-badge {
   display: inline-flex; align-items: center; gap: 5px; width: fit-content;
