@@ -1787,20 +1787,6 @@ const FORCE_STACK_STYLE = { display: "flex", flexDirection: "column", gap: 14 };
 function ReceiveForm({ items, receipts = [], purchaseOptions = [], initialMode = "existing", onReceiveStock, onReceiveNewItem, onClose }) {
   const [mode, setMode] = useState(initialMode); // "existing" | "new"
   const [itemId, setItemId] = useState(items[0]?.id || "");
-  const [issueDate, setIssueDate] = useState("");
-  const [today, setToday] = useState(issueToday);
-  const [savingIssue, setSavingIssue] = useState(false);
-  const [issueError, setIssueError] = useState(false);
-  const missingRanges = useMemo(() => missingIssueRanges(issues, today), [issues, today]);
-  useEffect(() => {
-    const refresh = () => setToday(issueToday());
-    const timer = setInterval(refresh, 30000);
-    window.addEventListener("focus", refresh);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener("focus", refresh);
-    };
-  }, []);
   const [supplier, setSupplier] = useState("");
   const [materialQuery, setMaterialQuery] = useState("");
   const [materialOpen, setMaterialOpen] = useState(false);
@@ -2249,6 +2235,20 @@ const defaultIssueQuantity = (item) => {
 
 function IssueView({ items, issues, objects, checklists = [], role, onIssue, onAddObject, onToggleObjectActive, onClearIssues, onCancelIssue }) {
   const [itemId, setItemId] = useState(items[0]?.id || "");
+  const [issueDate, setIssueDate] = useState("");
+  const [today, setToday] = useState(issueToday);
+  const [savingIssue, setSavingIssue] = useState(false);
+  const [issueError, setIssueError] = useState(false);
+  const missingRanges = useMemo(() => missingIssueRanges(issues, today), [issues, today]);
+  useEffect(() => {
+    const refresh = () => setToday(issueToday());
+    const timer = setInterval(refresh, 30000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
   const [objectId, setObjectId] = useState("");
   const [retireAsk, setRetireAsk] = useState(null); // { oldObj, newObj } — вопрос «старый объект выбыл?» при выборе в выдаче
   const [addAsk, setAddAsk] = useState(null); // { oldObj } — вопрос при добавлении объекта с уже занятым номером
